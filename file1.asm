@@ -182,6 +182,19 @@ speed_text: db '078', 0
 speed_unit_text: db 'km/h', 0
 ;----steering wheel:
 wheel_dy2: dw 0
+;---- steering animation ----
+STEER_MAX      equ 4            ; max wheel angle step (4 * 12 degrees = 48 degrees)
+steer_angle:   db 0             ; signed: negative = left, positive = right
+sin_table:     dw 0, 13, 26, 38, 48     ; sin(k*12 deg) * 64
+cos_table:     dw 64, 63, 58, 52, 43    ; cos(k*12 deg) * 64
+wheel_dx:      dw 0
+wheel_dy:      dw 0
+wheel_d2:      dw 0
+wheel_sin:     dw 0
+wheel_cos:     dw 0
+wheel_t:       dw 0
+wheel_u:       dw 0
+wheel_v:       dw 0
 
 ;===gear
 gear_text: db 'D', 0            ; change to 'R' later when reversing
@@ -758,8 +771,6 @@ drawSpeed:
 
 
 
-
-
 drawSteeringWheel:
     push ax
     push bx
@@ -768,17 +779,36 @@ drawSteeringWheel:
     push si
     push di
 
+    mov al, [steer_angle]       ; look up sin / cos of the current angle
+    cbw
+    mov bx, ax
+    cmp bx, 0
+    jge sw_abs
+    neg bx
+sw_abs:
+    shl bx, 1
+    mov dx, [cos_table+bx]
+    mov [wheel_cos], dx
+    mov dx, [sin_table+bx]
+    cmp byte [steer_angle], 0
+    jge sw_sin
+    neg dx
+sw_sin:
+    mov [wheel_sin], dx
+
     mov si, 137                 ; y = top row of the wheel
 w_row:
     mov ax, si
     sub ax, 180                 ; centre y = 180
+    mov [wheel_dy], ax
     imul ax
-    mov [wheel_dy2], ax         ; dy squared
+    mov [wheel_dy2], ax
 
     mov cx, 257                 ; x = left side of the wheel
 w_col:
     mov ax, cx
     sub ax, 300                 ; centre x = 300
+    mov [wheel_dx], ax
     imul ax
     add ax, [wheel_dy2]         ; AX = distance squared from centre
 
@@ -787,23 +817,51 @@ w_col:
     ja w_next
     cmp ax, 144                 ; inside the hub (12 squared)?
     jbe w_hub
-    cmp word [wheel_dy2], 9     ; spoke rows
+    mov [wheel_d2], ax
+
+    mov ax, [wheel_dy]          ; v = (dy*cos - dx*sin) / 64
+    imul word [wheel_cos]
+    mov [wheel_t], ax
+    mov ax, [wheel_dx]
+    imul word [wheel_sin]
+    sub [wheel_t], ax
+    mov ax, [wheel_t]
+    sar ax, 6
+    mov [wheel_v], ax
+
+    mov ax, [wheel_dx]          ; u = (dx*cos + dy*sin) / 64
+    imul word [wheel_cos]
+    mov [wheel_t], ax
+    mov ax, [wheel_dy]
+    imul word [wheel_sin]
+    add ax, [wheel_t]
+    sar ax, 6
+    mov [wheel_u], ax
+
+    mov ax, [wheel_v]           ; spoke: close to the wheel's own horizontal axis
+    imul ax
+    cmp ax, 9
     jbe w_draw
-    cmp ax, 1225                ; inside the hole (35 squared)?
+    cmp word [wheel_d2], 1225   ; inside the hole (35 squared)?
     jb w_next
+    cmp word [wheel_v], 0       ; rim: gold marker at the top of the wheel
+    jge w_draw
+    mov ax, [wheel_u]
+    imul ax
+    cmp ax, 9
+    ja w_draw
+    mov bl, 26
     jmp w_draw
 w_hub:
     mov bl, 7                   ; grey hub
 
 w_draw:
-    push ax
     mov ax, si
     mov dx, 320
     mul dx
     add ax, cx
     mov di, ax
     mov [es:di], bl             ; put the pixel
-    pop ax
 
 w_next:
     inc cx
@@ -821,6 +879,7 @@ w_next:
     pop bx
     pop ax
     ret
+
 
 drawBuildings:
     push ax
@@ -1105,6 +1164,32 @@ tt_done:
     pop dx
     pop cx
     pop bx
+    pop ax
+    ret
+
+; updateSteering: wheel turns towards the active indicator, back to centre when off
+updateSteering:
+    push ax
+    mov al, 0                   ; target = straight
+    cmp byte [indicator_right], 0
+    je us2_left
+    mov al, STEER_MAX
+us2_left:
+    cmp byte [indicator_left], 0
+    je us2_go
+    mov al, -STEER_MAX
+us2_go:
+    mov ah, [steer_angle]
+    cmp ah, al
+    je us2_done
+    jl us2_up                   ; signed compare
+    dec ah
+    jmp us2_store
+us2_up:
+    inc ah
+us2_store:
+    mov [steer_angle], ah
+us2_done:
     pop ax
     ret
 
@@ -1888,6 +1973,7 @@ dsn_b3:
 resetInput:
     mov word [speed], 0
     mov byte [current_lane], 1
+    mov byte [steer_angle], 0
     mov byte [gear_text], 'D'
     mov byte [reversing], 0
     mov word [move_dy], 0
@@ -1931,6 +2017,7 @@ runHighway:
 rh_loop:
     call waitTick
     call handleInput            ; Partner A
+    call updateSteering
     call updateGame             ; Partner B
     call drawFrame
     cmp byte [game_state], 0
@@ -2729,6 +2816,7 @@ rp_loop:
     mov al, [current_lane]
     mov [prev_lane], al
     call handleInput            ; Partner A
+    call updateSteering
     call updateParkMove         ; Partner A: move_dy
     call moveParkWorld          ; every car and cone moves by move_dy
     call updateSensor           ; Partner A
