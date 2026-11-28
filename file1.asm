@@ -15,6 +15,23 @@ CAR_START_Y    equ 90           ; row where a new car appears (horizon is 88)
 CAR_GONE_Y     equ 150          ; row where a car has passed the player
 HIT_Y          equ 150          ; car bottom at this row = touching the bonnet
 PATTERN_LEN    equ 12           ; entries in lane_pattern
+
+; ---- Phase 3 Parking constants (Partner B) ----
+HORIZON        equ 88           ; row of the horizon
+REF_F          equ 62           ; scale: at 62 rows below the horizon 1 world unit = 1 pixel
+LANE_W         equ 50           ; world units between two lanes
+CAR_HW         equ 30           ; half width of the player's car (world units)
+SIDE_NEAR      equ 24           ; the sensor also looks this far to the side
+CAR_BACK       equ 167          ; row of the back of the player's car
+CLIP_BOTTOM    equ 168          ; nothing is drawn below this row (dashboard starts here)
+PARK_MIN       equ -10          ; how far the lot can slide away when reversing
+PARK_MAX       equ 90           ; how far it can slide towards us (end of the bay)
+PARK_SCORE     equ 1200         ; score at the start of the Parking level
+HIT_BACK       equ 8            ; rows the lot slides back after a hit
+BAY_L          equ 12           ; bay: left edge  (world x)
+BAY_R          equ 88           ;      right edge (world x)
+BAY_BASE       equ 118          ;      near edge (bottom row) at the start
+BAY_DEPTH      equ 30           ;      depth (world units)
 road_shift: dw 0                ; sideways shift of the road on the current row
 sky_blue: db 16, 33, 51, 59
 grass_green: db 17, 30, 42, 25
@@ -1557,6 +1574,9 @@ showEndMessage:
     mov byte [text_colour], 26  ; gold for a win
     cmp byte [game_state], 1
     je em_print
+    mov si, msg_park            ; Parking: car parked
+    cmp byte [game_state], 5
+    je em_print
     mov byte [text_colour], 21  ; red for a loss
     mov si, msg_time
     cmp byte [game_state], 2
@@ -1688,6 +1708,7 @@ indicator_timer: db 0           ; ticks left before the indicator turns off
 
 handleInput:
     push ax
+    mov byte [reversing], 0     ; Phase 3: 1 only on ticks where Down is pressed at speed 0
 
     cmp byte [indicator_timer], 0   ; count the indicator down once per tick
     je hi_next
@@ -1757,10 +1778,981 @@ hi_down:
     cmp word [speed], 0         ; reverse only when stopped
     jne hi_next                 ; moving: ignore it, Down never brakes
     mov byte [gear_text], 'R'
+    mov byte [reversing], 1     ; Phase 3: tells updateParkMove to back up
     jmp hi_next
 
 hi_done:
     pop ax
+    ret
+
+
+; ======================================================================
+;  PHASE 3 - PARTNER A  (reverse, parking sensor, input reset)
+;  If your teammate's real code is already in the file after git pull,
+;  keep THEIR version and delete this whole block (up to the END marker).
+; ======================================================================
+CAR_FRONT      equ 150          ; row of the front of the player's car
+SENSOR_Y       equ 22           ; top row of the sensor bar (under the banner)
+SENSOR_FAR     equ 150          ; sensor_dist when nothing is near
+
+reversing:     db 0             ; 1 on ticks where Down is pressed at speed 0
+move_dy:       dw 0             ; + driving forward, - reversing
+sensor_dist:   dw SENSOR_FAR    ; distance to the nearest object, 0 = touching
+; sensor_objs is defined with the Parking data below
+
+updateParkMove:
+    mov word [move_dy], 0
+    cmp byte [reversing], 0
+    je upm_forward
+    mov word [move_dy], -2      ; reversing: objects move away
+    ret
+upm_forward:
+    push ax
+    mov ax, [speed]
+    add ax, 31
+    shr ax, 5                   ; 0 when stopped, 1..4 when moving
+    mov [move_dy], ax
+    pop ax
+    ret
+
+updateSensor:                   ; sensor_dist = nearest (CAR_FRONT - row)
+    push ax
+    push dx
+    push si
+    mov ax, SENSOR_FAR
+    mov si, sensor_objs
+us_next:
+    mov dx, [si]
+    cmp dx, 0FFFFh
+    je us_done
+    cmp dx, CAR_FRONT
+    jae us_touch
+    neg dx
+    add dx, CAR_FRONT           ; DX = CAR_FRONT - row
+    jmp us_cmp
+us_touch:
+    xor dx, dx                  ; at or past the front = touching
+us_cmp:
+    cmp dx, ax
+    jae us_skip
+    mov ax, dx
+us_skip:
+    add si, 2
+    jmp us_next
+us_done:
+    mov [sensor_dist], ax
+    pop si
+    pop dx
+    pop ax
+    ret
+
+drawSensor:                     ; 3 blocks: green / yellow / red
+    push ax
+    push bx
+    mov word [rect_y], SENSOR_Y
+    mov word [rect_w], 16
+    mov word [rect_h], 8
+    mov bl, 1                   ; step 1 = green
+    mov bh, 23
+    mov ax, [sensor_dist]
+    cmp ax, 24
+    jae dsn_draw
+    mov bl, 2                   ; step 2 = yellow
+    mov bh, 26
+    cmp ax, 10
+    jae dsn_draw
+    mov bl, 3                   ; step 3 = red
+    mov bh, 21
+dsn_draw:
+    mov word [rect_x], 130      ; block 1 is always lit
+    mov [rect_c], bh
+    call drawRect
+    mov word [rect_x], 150      ; block 2 from step 2
+    mov [rect_c], bh
+    cmp bl, 2
+    jae dsn_b2
+    mov byte [rect_c], 8
+dsn_b2:
+    call drawRect
+    mov word [rect_x], 170      ; block 3 at step 3
+    mov [rect_c], bh
+    cmp bl, 3
+    jae dsn_b3
+    mov byte [rect_c], 8
+dsn_b3:
+    call drawRect
+    pop bx
+    pop ax
+    ret
+
+resetInput:
+    mov word [speed], 0
+    mov byte [current_lane], 1
+    mov byte [gear_text], 'D'
+    mov byte [reversing], 0
+    mov word [move_dy], 0
+    mov word [sensor_dist], SENSOR_FAR
+    mov byte [indicator_left], 0
+    mov byte [indicator_right], 0
+    mov byte [indicator_timer], 0
+    ret
+; ===== END OF PARTNER A BLOCK =====
+
+; ======================================================================
+;  PHASE 3 - PARTNER B
+; ======================================================================
+
+; resetHighway: every value of a Highway run goes back to its start
+resetHighway:
+    mov word [distance_m], 0
+    mov word [dist_frac], 0
+    mov word [score_val], 0
+    mov word [time_ticks], TIME_TOTAL
+    mov byte [fuel_level], FUEL_MAX
+    mov word [fuel_acc], 0
+    mov byte [crash_timer], 0
+    mov byte [road_scroll], 0
+    mov byte [lane_idx], 0
+    mov byte [game_state], 0
+    mov byte [car_lane], 0      ; same start as Phase 2: blue, teal, gold car
+    mov byte [car_lane+1], 2
+    mov byte [car_lane+2], 1
+    mov word [car_posy], 118
+    mov word [car_posy+2], 104
+    mov word [car_posy+4], 96
+    call resetInput             ; speed, lane, gear, reversing, sensor, indicators
+    ret
+
+
+; runHighway: one Highway level (exactly the Phase 2 loop)
+runHighway:
+    call resetHighway
+    call flushKeys
+rh_loop:
+    call waitTick
+    call handleInput            ; Partner A
+    call updateGame             ; Partner B
+    call drawFrame
+    cmp byte [game_state], 0
+    je rh_loop
+
+    cmp byte [game_state], 4    ; Esc: leave without a message
+    je rh_leave
+    call showEndMessage
+    call flushKeys
+    mov ah, 0                   ; wait for a key
+    int 16h
+rh_leave:
+    call flushKeys              ; nothing left over for the menu
+    ret
+
+
+; ---- menu ----
+menu_title:  db 'DR. DRIVING', 0
+menu_sub:    db 'CHOOSE A LEVEL', 0
+menu_opt1:   db '1  HIGHWAY', 0
+menu_opt2:   db '2  PARKING', 0
+menu_esc:    db 'ESC  QUIT', 0
+
+; drawMenu: start screen, drawn in the hidden buffer and then shown
+drawMenu:
+    push ax
+    push si
+    push es
+    mov ax, BUF_SEG
+    mov es, ax
+    call drawSky
+    call drawGrass
+
+    mov word [rect_x], 70       ; orange border of the panel
+    mov word [rect_y], 24
+    mov word [rect_w], 180
+    mov word [rect_h], 150
+    mov byte [rect_c], 19
+    call drawRect
+    mov word [rect_x], 72       ; dark inside
+    mov word [rect_y], 26
+    mov word [rect_w], 176
+    mov word [rect_h], 146
+    mov byte [rect_c], 22
+    call drawRect
+    mov word [rect_x], 90       ; orange line under the title
+    mov word [rect_y], 56
+    mov word [rect_w], 140
+    mov word [rect_h], 2
+    mov byte [rect_c], 19
+    call drawRect
+
+    mov byte [text_row], 5
+    mov byte [text_col], 14
+    mov byte [text_colour], 26  ; gold title
+    mov si, menu_title
+    call printStringT
+
+    mov byte [text_row], 8
+    mov byte [text_col], 13
+    mov byte [text_colour], 15
+    mov si, menu_sub
+    call printStringT
+
+    mov byte [text_row], 11
+    mov byte [text_col], 14
+    mov byte [text_colour], 23  ; green options
+    mov si, menu_opt1
+    call printStringT
+
+    mov byte [text_row], 13
+    mov byte [text_col], 14
+    mov si, menu_opt2
+    call printStringT
+
+    mov byte [text_row], 17
+    mov byte [text_col], 15
+    mov byte [text_colour], 21  ; red quit line
+    mov si, menu_esc
+    call printStringT
+
+    call flipScreen
+    pop es
+    pop si
+    pop ax
+    ret
+
+; ---- Parking level data (Partner B) ----
+park_off:      dw 0             ; how far the whole lot has slid towards the player (signed)
+prev_lane:     db 1             ; lane at the start of the tick (to undo a lane change into an object)
+park_banner:   db 'PARKING - LEVEL 2', 0
+
+; shared by the projection routines
+p_f:           dw 0             ; rows below the horizon of the object's bottom
+p_bot:         dw 0             ; bottom row of the object
+p_top:         dw 0             ; top row of the object
+p_x:           dw 0             ; left x on screen (can be negative)
+p_w:           dw 0             ; width on screen
+p_h:           dw 0             ; height on screen
+p_L:           dw 0             ; left edge in world units, already shifted by the lane
+
+; one record per object (6 words):
+;   type (0 car, 1 cone), world x of the centre, width, height, bottom row at the start, colour
+park_objs:
+    dw 0, -110, 36, 27, 106, 25     ; teal car, far left
+    dw 0, -12, 40, 30, 118, 15      ; white car, left of the bay
+    dw 0, 112, 40, 30, 118, 21      ; red car, right of the bay
+    dw 1, 6, 12, 16, 124, 19        ; cone at the left corner of the bay
+    dw 1, 94, 12, 16, 124, 19       ; cone at the right corner of the bay
+    dw 0FFFFh
+
+; sensor_objs: one word per object = its bottom row if it is in the way, else 0
+sensor_objs:   times 8 dw 0
+               dw 0FFFFh
+
+; extra variables for the bay
+b_top:         dw 0
+b_bot:         dw 0
+b_x:           dw 0
+b_w:           dw 0
+b_c:           dw 0
+b_px:          dw 0
+b_py:          dw 0
+msg_park:      db '  CAR PARKED!  ', 0
+
+; getLateral: AX = how far the lot is shifted sideways by the player's lane
+; (lane 0 = +LANE_W, lane 1 = 0, lane 2 = -LANE_W), signed
+getLateral:
+    push cx
+    push dx
+    mov al, [current_lane]
+    xor ah, ah
+    neg ax
+    inc ax                      ; 1 - lane
+    mov cx, LANE_W
+    imul cx
+    pop dx
+    pop cx
+    ret
+
+
+; clipRectAt: AX = x (signed), BX = y (signed), CX = width, DX = height, rect_c = colour
+clipRectAt:
+    mov [rect_x], ax
+    mov [rect_y], bx
+    mov [rect_w], cx
+    mov [rect_h], dx
+    call drawRectClip
+    ret
+
+
+; drawRectClip: like drawRect, but x and y may be negative and anything
+; outside the screen / below CLIP_BOTTOM is cut off. rect_x..rect_h are kept.
+drawRectClip:
+    push ax
+    push bx
+    push cx
+    push dx
+    push word [rect_x]
+    push word [rect_y]
+    push word [rect_w]
+    push word [rect_h]
+    mov ax, [rect_x]
+    mov bx, [rect_w]
+    cmp ax, 0
+    jge rcl_x1
+    add bx, ax                  ; part of the left side is off screen
+    xor ax, ax
+rcl_x1:
+    mov cx, 320
+    sub cx, ax
+    cmp bx, cx
+    jle rcl_x2
+    mov bx, cx                  ; cut off at the right edge
+rcl_x2:
+    cmp bx, 1
+    jl rcl_skip
+    mov [rect_x], ax
+    mov [rect_w], bx
+    mov ax, [rect_y]
+    mov bx, [rect_h]
+    cmp ax, 0
+    jge rcl_y1
+    add bx, ax
+    xor ax, ax
+rcl_y1:
+    mov cx, CLIP_BOTTOM
+    sub cx, ax
+    cmp bx, cx
+    jle rcl_y2
+    mov bx, cx                  ; cut off above the dashboard
+rcl_y2:
+    cmp bx, 1
+    jl rcl_skip
+    mov [rect_y], ax
+    mov [rect_h], bx
+    call drawRect
+rcl_skip:
+    pop word [rect_h]
+    pop word [rect_w]
+    pop word [rect_y]
+    pop word [rect_x]
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+
+; projectObj: SI = object record. Fills p_f, p_bot, p_x, p_w, p_h, p_L
+; (perspective: everything scales with the rows below the horizon)
+projectObj:
+    push ax
+    push bx
+    push dx
+    mov ax, [si+8]              ; bottom row at the start
+    add ax, [park_off]          ; + how far the lot has slid
+    mov [p_bot], ax
+    sub ax, HORIZON
+    mov [p_f], ax
+    mov bx, REF_F
+    mov ax, [si+4]              ; width on screen = width * f / REF_F
+    mul word [p_f]
+    div bx
+    mov [p_w], ax
+    mov ax, [si+6]              ; height on screen
+    mul word [p_f]
+    div bx
+    mov [p_h], ax
+    call getLateral             ; left edge in world units
+    add ax, [si+2]
+    mov bx, [si+4]
+    shr bx, 1
+    sub ax, bx
+    mov [p_L], ax
+    imul word [p_f]             ; screen x = 160 + L * f / REF_F
+    mov bx, REF_F
+    idiv bx
+    add ax, 160
+    mov [p_x], ax
+    pop dx
+    pop bx
+    pop ax
+    ret
+
+
+; drawParkedCar: SI = object record
+drawParkedCar:
+    push ax
+    push bx
+    push cx
+    push dx
+    call projectObj
+    mov ax, [p_bot]
+    sub ax, [p_h]
+    mov [p_top], ax
+
+    mov al, [si+10]             ; body
+    mov [rect_c], al
+    mov ax, [p_x]
+    mov bx, [p_top]
+    mov cx, [p_w]
+    mov dx, [p_h]
+    call clipRectAt
+
+    mov cx, [p_w]               ; rear window: x + w/8, y + h/8 + 1, w - w/4, h/3
+    shr cx, 3
+    mov ax, [p_x]
+    add ax, cx
+    mov bx, [p_h]
+    shr bx, 3
+    inc bx
+    add bx, [p_top]
+    shl cx, 1
+    mov dx, [p_w]
+    sub dx, cx
+    mov cx, dx                  ; CX = window width
+    push ax
+    push bx
+    mov ax, [p_h]
+    xor dx, dx
+    mov bx, 3
+    div bx
+    mov dx, ax                  ; DX = window height
+    pop bx
+    pop ax
+    cmp dx, 1
+    jae dpc_win
+    mov dx, 1
+dpc_win:
+    mov byte [rect_c], 22
+    call clipRectAt
+
+    mov ax, [p_w]               ; tail lights: w/6 wide, h/5 high
+    xor dx, dx
+    mov bx, 6
+    div bx
+    cmp ax, 2
+    jae dpc_lw
+    mov ax, 2
+dpc_lw:
+    mov cx, ax                  ; CX = light width
+    mov ax, [p_h]
+    xor dx, dx
+    mov bx, 5
+    div bx
+    cmp ax, 1
+    jae dpc_lh
+    mov ax, 1
+dpc_lh:
+    mov dx, ax                  ; DX = light height
+    mov bx, [p_bot]
+    sub bx, dx
+    dec bx                      ; BX = y of the lights
+    mov byte [rect_c], 21
+    mov ax, [p_x]
+    inc ax
+    call clipRectAt             ; left light
+    mov ax, [p_x]
+    add ax, [p_w]
+    sub ax, cx
+    dec ax
+    call clipRectAt             ; right light
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+
+; moveParkWorld: slide the whole lot by move_dy (every car and cone moves with it)
+moveParkWorld:
+    push ax
+    mov ax, [park_off]
+    add ax, [move_dy]
+    cmp ax, PARK_MIN
+    jge mpw_1
+    mov ax, PARK_MIN
+mpw_1:
+    cmp ax, PARK_MAX
+    jle mpw_2
+    mov ax, PARK_MAX
+mpw_2:
+    mov [park_off], ax
+    call feedSensor
+    pop ax
+    ret
+
+
+drawBanner:                     ; "PARKING - LEVEL 2" at the top
+    push si
+    mov word [rect_x], 59
+    mov word [rect_y], 3
+    mov word [rect_w], 146
+    mov word [rect_h], 13
+    mov byte [rect_c], 19
+    call drawRect
+    mov word [rect_x], 60
+    mov word [rect_y], 4
+    mov word [rect_w], 144
+    mov word [rect_h], 11
+    mov byte [rect_c], 22
+    call drawRect
+    mov byte [text_row], 1
+    mov byte [text_col], 8
+    mov byte [text_colour], 15
+    mov si, park_banner
+    call printStringT
+    pop si
+    ret
+
+
+drawParkObjects:                ; far objects first
+    push si
+    mov si, park_objs
+dpo_next:
+    cmp word [si], 0FFFFh
+    je dpo_done
+    cmp word [si], 0
+    jne dpo_cone
+    call drawParkedCar
+    jmp dpo_step
+dpo_cone:
+    call drawCone
+dpo_step:
+    add si, 12
+    jmp dpo_next
+dpo_done:
+    pop si
+    ret
+
+
+drawParkScene:
+    call drawSky
+    mov word [rect_x], 0        ; grass strip behind the lot
+    mov word [rect_y], 66
+    mov word [rect_w], 320
+    mov word [rect_h], 22
+    mov byte [rect_c], 17
+    call drawRect
+    mov word [rect_y], 88       ; the lot
+    mov word [rect_h], 80
+    mov byte [rect_c], 18
+    call drawRect
+    call drawBay
+    call drawParkObjects
+    call drawCar                ; bonnet + dashboard
+    call drawTime
+    call drawScore
+    call drawFuel
+    call drawSpeed
+    call drawSteeringWheel
+    call drawGear
+    call drawLaneArrows
+    call drawIndicators
+    call drawBanner
+    call drawSensor
+    call drawCrashText
+    ret
+
+
+drawParkingFrame:
+    push ax
+    push es
+    mov ax, BUF_SEG
+    mov es, ax
+    call drawParkScene
+    call flipScreen
+    pop es
+    pop ax
+    ret
+
+
+; feedSensor: fills sensor_objs from park_objs for the current lane and slide.
+; An object straight ahead gives its bottom row (at most CAR_FRONT = touching).
+; An object just beside the car gives at most CAR_FRONT - 1 (close, not touching).
+; Anything else, or an object completely behind the car, gives 0 (ignored).
+feedSensor:
+    push ax
+    push bx
+    push dx
+    push si
+    push di
+    mov si, park_objs
+    mov di, sensor_objs
+fs_next:
+    cmp word [si], 0FFFFh
+    je fs_done
+    call projectObj
+    xor dx, dx                  ; DX = entry, 0 = ignore
+    mov ax, [p_bot]
+    sub ax, [p_h]               ; top row of the object
+    cmp ax, CAR_BACK
+    jg fs_store                 ; completely behind the car
+    mov ax, [p_L]               ; AX = left edge, BX = right edge
+    mov bx, ax
+    add bx, [si+4]
+    cmp bx, -CAR_HW
+    jle fs_near
+    cmp ax, CAR_HW
+    jge fs_near
+    mov dx, [p_bot]             ; straight ahead: can touch
+    cmp dx, CAR_FRONT
+    jbe fs_store
+    mov dx, CAR_FRONT
+    jmp fs_store
+fs_near:
+    cmp bx, -(CAR_HW+SIDE_NEAR)
+    jle fs_store
+    cmp ax, CAR_HW+SIDE_NEAR
+    jge fs_store
+    mov dx, [p_bot]             ; beside the car: close but not touching
+    cmp dx, CAR_FRONT-1
+    jbe fs_store
+    mov dx, CAR_FRONT-1
+fs_store:
+    mov [di], dx
+    add di, 2
+    add si, 12
+    jmp fs_next
+fs_done:
+    pop di
+    pop si
+    pop dx
+    pop bx
+    pop ax
+    ret
+
+
+refreshSensor:                  ; rebuild the table and the sensor reading
+    call feedSensor
+    call updateSensor
+    ret
+
+
+
+; drawCone: SI = object record. Orange triangle with a white stripe.
+drawCone:
+    push ax
+    push bx
+    push cx
+    push dx
+    push di
+    call projectObj
+    cmp word [p_h], 0
+    je dc_done
+    xor di, di                  ; DI = row of the cone, 0 = top
+dc_row:
+    cmp di, [p_h]
+    jae dc_done
+    mov byte [rect_c], 19
+    mov ax, di
+    mov bx, 5
+    mul bx                      ; 5 * row
+    mov bx, [p_h]
+    shl bx, 1                   ; 2 * height
+    cmp ax, bx
+    jb dc_col
+    add bx, [p_h]               ; 3 * height
+    cmp ax, bx
+    jae dc_col
+    mov byte [rect_c], 15       ; white stripe in the middle
+dc_col:
+    mov ax, [p_w]               ; width of this row = w * (row + 1) / h
+    mov bx, di
+    inc bx
+    mul bx
+    div word [p_h]
+    cmp ax, 1
+    jae dc_w
+    mov ax, 1
+dc_w:
+    mov cx, ax                  ; CX = width of this row
+    mov bx, [p_w]
+    sub bx, cx
+    shr bx, 1
+    add bx, [p_x]
+    mov ax, bx                  ; AX = x
+    mov bx, [p_bot]
+    sub bx, [p_h]
+    add bx, di                  ; BX = y
+    mov dx, 1
+    call clipRectAt
+    inc di
+    jmp dc_row
+dc_done:
+    pop di
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+
+; bayRows: AX = top row, DX = bottom row of the bay (it slides with the lot)
+bayRows:
+    push bx
+    push cx
+    mov cx, BAY_BASE
+    add cx, [park_off]          ; CX = bottom row
+    mov ax, cx
+    sub ax, HORIZON             ; rows below the horizon
+    mov bx, BAY_DEPTH
+    mul bx
+    mov bx, REF_F
+    div bx                      ; AX = height on screen
+    mov bx, cx
+    sub bx, ax
+    mov ax, bx                  ; AX = top row
+    mov dx, cx                  ; DX = bottom row
+    pop cx
+    pop bx
+    ret
+
+
+; drawBay: green bay with a white outline (open at the near side) and a P
+drawBay:
+    push ax
+    push bx
+    push cx
+    push dx
+    call bayRows
+    mov [b_top], ax
+    mov [b_bot], dx
+    mov ax, dx
+    sub ax, HORIZON
+    mov [p_f], ax
+    call getLateral
+    mov cx, ax                  ; CX = lane shift
+    mov ax, cx
+    add ax, BAY_L
+    imul word [p_f]
+    mov bx, REF_F
+    idiv bx
+    add ax, 160
+    mov [b_x], ax               ; left edge on screen
+    mov ax, cx
+    add ax, BAY_R
+    imul word [p_f]
+    idiv bx
+    add ax, 160
+    sub ax, [b_x]
+    mov [b_w], ax               ; width on screen
+
+    mov byte [rect_c], 15       ; white outline
+    mov ax, [b_x]
+    mov bx, [b_top]
+    mov cx, [b_w]
+    mov dx, [b_bot]
+    sub dx, bx
+    call clipRectAt
+    mov byte [rect_c], 17       ; green inside, near side open
+    mov ax, [b_x]
+    add ax, 2
+    mov bx, [b_top]
+    add bx, 2
+    mov cx, [b_w]
+    sub cx, 4
+    mov dx, [b_bot]
+    sub dx, [b_top]
+    sub dx, 2
+    call clipRectAt
+
+    mov ax, [b_bot]             ; letter P: cell size c = height / 12, between 1 and 2
+    sub ax, [b_top]
+    xor dx, dx
+    mov bx, 12
+    div bx
+    cmp ax, 1
+    jae db_c1
+    mov ax, 1
+db_c1:
+    cmp ax, 2
+    jbe db_c2
+    mov ax, 2
+db_c2:
+    mov [b_c], ax
+    mov bx, ax
+    add ax, ax
+    add ax, bx                  ; AX = 3c = width of the P
+    mov cx, [b_w]
+    sub cx, ax
+    sar cx, 1
+    add cx, [b_x]
+    mov [b_px], cx
+    mov ax, [b_top]
+    add ax, 4
+    mov [b_py], ax
+
+    mov byte [rect_c], 15
+    mov ax, [b_px]              ; stem
+    mov bx, [b_py]
+    mov cx, [b_c]
+    mov dx, cx
+    shl dx, 3
+    sub dx, cx                  ; 7c
+    call clipRectAt
+    mov ax, [b_px]              ; top bar
+    add ax, [b_c]
+    mov bx, [b_py]
+    mov cx, [b_c]
+    shl cx, 1
+    mov dx, [b_c]
+    call clipRectAt
+    mov ax, [b_px]              ; middle bar
+    add ax, [b_c]
+    mov bx, [b_c]
+    shl bx, 1
+    add bx, [b_c]
+    add bx, [b_py]              ; y + 3c
+    mov cx, [b_c]
+    shl cx, 1
+    mov dx, [b_c]
+    call clipRectAt
+    mov ax, [b_px]              ; right side of the bowl
+    mov cx, [b_c]
+    shl cx, 1
+    add ax, cx
+    mov bx, [b_py]
+    mov cx, [b_c]
+    mov dx, cx
+    shl dx, 2                   ; 4c
+    call clipRectAt
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+
+; checkParkHit: sensor_dist = 0 means we touch a car or cone
+checkParkHit:
+    push ax
+    cmp word [sensor_dist], 0
+    jne cph_done
+    cmp byte [crash_timer], 0
+    jne cph_stop
+    mov ax, [score_val]         ; -50 points, once per hit
+    sub ax, CRASH_PENALTY
+    jnc cph_score
+    xor ax, ax
+cph_score:
+    mov [score_val], ax
+    mov byte [crash_timer], 12
+cph_stop:
+    mov word [speed], 0
+    mov al, [current_lane]
+    cmp al, [prev_lane]
+    je cph_bounce
+    mov al, [prev_lane]         ; we steered into it: undo the lane change
+    mov [current_lane], al
+    mov byte [indicator_left], 0
+    mov byte [indicator_right], 0
+    call refreshSensor
+    cmp word [sensor_dist], 0
+    jne cph_done
+cph_bounce:
+    sub word [park_off], HIT_BACK   ; we drove into it: the lot slides back a little
+    cmp word [park_off], PARK_MIN
+    jge cph_ref
+    mov word [park_off], PARK_MIN
+cph_ref:
+    call refreshSensor
+cph_done:
+    pop ax
+    ret
+
+
+; checkParkDone: stopped, fully inside the bay and touching nothing = success
+checkParkDone:
+    push ax
+    push bx
+    push cx
+    push dx
+    cmp word [speed], 0
+    jne cpd_no
+    cmp byte [reversing], 0
+    jne cpd_no
+    cmp word [sensor_dist], 0
+    je cpd_no
+    call bayRows                ; AX = top, DX = bottom
+    cmp dx, CAR_BACK
+    jl cpd_no                   ; the back of the car is still outside
+    cmp ax, CAR_FRONT
+    jg cpd_no                   ; the front of the car is past the end of the bay
+    call getLateral
+    mov cx, ax
+    add ax, BAY_L
+    cmp ax, -CAR_HW
+    jg cpd_no                   ; sticks out on the left
+    mov ax, cx
+    add ax, BAY_R
+    cmp ax, CAR_HW
+    jl cpd_no                   ; sticks out on the right
+    mov byte [game_state], 5    ; parked!
+cpd_no:
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+
+; checkParkTime: the time bar runs out in Parking too
+checkParkTime:
+    cmp byte [game_state], 0
+    jne cpt_done
+    cmp word [time_ticks], 0
+    jne cpt_done
+    mov byte [game_state], 2
+cpt_done:
+    ret
+
+
+; resetParking: start values of a Parking run
+resetParking:
+    mov word [park_off], 0
+    mov word [score_val], PARK_SCORE
+    mov word [time_ticks], TIME_TOTAL
+    mov byte [fuel_level], FUEL_MAX
+    mov byte [crash_timer], 0
+    mov byte [game_state], 0
+    call resetInput
+    mov al, [current_lane]
+    mov [prev_lane], al
+    call refreshSensor
+    ret
+
+
+; runParking: one Parking level
+runParking:
+    call resetParking
+    call flushKeys
+rp_loop:
+    call waitTick
+    mov al, [current_lane]
+    mov [prev_lane], al
+    call handleInput            ; Partner A
+    call updateParkMove         ; Partner A: move_dy
+    call moveParkWorld          ; every car and cone moves by move_dy
+    call updateSensor           ; Partner A
+    call checkParkHit           ; touching a car or cone: -50, stop
+    cmp byte [crash_timer], 0
+    je rp_time
+    dec byte [crash_timer]
+rp_time:
+    call updateTime
+    call updateHud
+    call checkParkDone          ; stopped inside the bay: success
+    call checkParkTime
+    call drawParkingFrame
+    cmp byte [game_state], 0
+    je rp_loop
+
+    cmp byte [game_state], 4    ; Esc: back to the menu without a message
+    je rp_leave
+    call showEndMessage         ; PARKED or TIME IS UP
+    call flushKeys
+    mov ah, 0                   ; wait for a key
+    int 16h
+rp_leave:
+    call flushKeys              ; nothing left over for the menu
     ret
 
 
@@ -1770,20 +2762,25 @@ start:
     cld
     call set_palette
 
-game_loop:
-    call waitTick
-    call handleInput            ; Partner A
-    call updateGame             ; Partner B
-    call drawFrame
-    cmp byte [game_state], 0
-    je game_loop
-
-    cmp byte [game_state], 4    ; Esc: leave without a message
-    je terminate
-    call showEndMessage
+main_menu:
+    call drawMenu
     call flushKeys
+menu_key:
     mov ah, 0                   ; wait for a key
     int 16h
+    cmp al, '1'
+    je menu_highway
+    cmp al, '2'
+    je menu_parking
+    cmp ah, 01h                 ; Esc leaves the game
+    je terminate
+    jmp menu_key
+menu_highway:
+    call runHighway
+    jmp main_menu
+menu_parking:
+    call runParking
+    jmp main_menu
 
 terminate:
     mov ax, 0003h               ; back to text mode
